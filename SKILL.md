@@ -34,11 +34,13 @@ When the user does not name a channel, choose by intent using `recommend`. It ma
 
 | User intent | Recommended | `--intent` |
 |---|---|---|
-| Generate an image (default) | 全能生图2.1 | `image-default` |
-| Generate a video (default) | wan3.0 | `video-default` |
+| Generate an image (default) | 全能生图-2.1 | `image-default` |
+| Generate a video (default) | Wan 3.0 | `video-default` |
 | Image-to-video only (one image → video) | Gemini Omni 1.2 Flash | `image-to-video` |
 | Video editing | happywan | `video-edit` |
-| Remove subtitles from a video | 视频去字幕 v3, quality `pro` | `subtitle-remove` |
+| Remove subtitles from a video | 视频去字幕v3, quality `pro` (input video max 180s) | `subtitle-remove` |
+| Upscale a blurry video | 模糊视频超清放大v3 (input video max 180s) | `video-upscale` |
+| Remove watermark from a video | 视频水印擦除1 \|快-最多60s (input video max 60s) | `watermark-remove` |
 
 ```sh
 python scripts/csyf.py recommend --intent image-default
@@ -46,9 +48,11 @@ python scripts/csyf.py recommend --intent video-default
 python scripts/csyf.py recommend --intent image-to-video
 python scripts/csyf.py recommend --intent video-edit
 python scripts/csyf.py recommend --intent subtitle-remove
+python scripts/csyf.py recommend --intent video-upscale
+python scripts/csyf.py recommend --intent watermark-remove
 ```
 
-- The output gives `channel_id`, `channel_name` and `suggested_options` (for `subtitle-remove`, `{"quality": "pro"}` when that channel supports `pro`). Pass the suggested options to the generation command, e.g. `--quality pro`.
+- The output gives `channel_id`, `channel_name`, `suggested_options` (for `subtitle-remove`, `{"quality": "pro"}` when that channel supports `pro`) and `max_duration_seconds` (when the channel has an input video duration limit). Pass the suggested options to the generation command, e.g. `--quality pro`.
 - A channel the user names explicitly always wins over these defaults. Tell the user which channel was picked.
 - If `recommend` finds no match (the account cannot see that channel, or it is disabled), run `channels --kind image|video` and pick the closest available one, or ask the user.
 
@@ -88,6 +92,7 @@ python scripts/csyf.py video --channel <ID_OR_NAME> --prompt "..." --duration 5 
 - **Duration (seconds):** if the user did not specify how many seconds the video should be, ask them before submitting — show the allowed `duration` values from the chosen channel's `uiOptions` (from `channels --kind video` / `recommend`), and note that duration affects the credit cost. Do not silently pick a duration. Only use the channel default without asking when the user explicitly says "default" / "you choose" or the channel has no `duration` option. For video transform channels (clean/upscale/edit) that have no `duration` option, do not ask.
 - `--mode` maps to the channel's `mode` option (e.g. `全能参考`, `首尾帧`, `文生视频`; exact values come from `channels --kind video`).
 - Video transform channels (clean/upscale/edit) may have an empty or optional prompt; still pass the channel's required options.
+- **Input video duration limits:** 视频去字幕v3 and 模糊视频超清放大v3 accept a reference video up to 180 seconds; 视频水印擦除1 |快-最多60s accepts up to 60 seconds. When the reference video is a local file, the script checks its duration against the channel limit and fails before uploading if it is too long. Public URLs are left for the server to validate.
 - Only pass media the user selected. Do not scan directories or upload unrelated files. Tell the user that local references are uploaded to the site's R2 and are accessible by link.
 
 ## 6. Waiting and results

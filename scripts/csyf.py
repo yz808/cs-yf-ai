@@ -260,15 +260,15 @@ def cmd_channels(args):
 RECOMMEND_RULES = {
     "image-default": {
         "kind": "image",
-        "aliases": ["全能生图2.1", "全能生图-2.1", "全能生图_2.1", "全能生图 2.1", "全能生图"],
+        "aliases": ["全能生图-2.1", "全能生图2.1", "全能生图_2.1", "全能生图 2.1", "全能生图"],
     },
     "video-default": {
         "kind": "video",
-        "aliases": ["wan3.0", "wan3", "wan"],
+        "aliases": ["wan3.0", "wan 3.0", "wan3", "wan"],
     },
     "image-to-video": {
         "kind": "video",
-        "aliases": ["omni-1.2-flash", "omni-1.2", "omni 1.2", "omni1.2", "gemini omni 1.2", "omni"],
+        "aliases": ["gemini omni 1.2 flash", "omni-1.2-flash", "omni-1.2", "omni 1.2", "omni1.2", "omni"],
     },
     "video-edit": {
         "kind": "video",
@@ -278,12 +278,40 @@ RECOMMEND_RULES = {
         "kind": "video",
         "aliases": ["视频去字幕v3", "去字幕v3", "去字幕", "video-clean-v3", "clean-v3", "clean"],
         "prefer_quality": "pro",
+        "max_duration_seconds": 180,
+    },
+    "video-upscale": {
+        "kind": "video",
+        "aliases": ["模糊视频超清放大v3", "超清放大v3", "超清放大", "视频放大v3", "upscale-v3", "upscale"],
+        "max_duration_seconds": 180,
+    },
+    "watermark-remove": {
+        "kind": "video",
+        "aliases": ["视频水印擦除1", "视频水印擦除", "水印擦除", "去水印", "watermark"],
+        "max_duration_seconds": 60,
     },
 }
 
 
 def normalize_name(name):
     return re.sub(r"[\s\-_.]+", "", str(name or "").lower())
+
+
+def channel_max_duration(name):
+    """渠道名里能识别的输入视频最长时长（秒）。线上：去字幕v3 / 超清放大v3 为 180s，
+    视频水印擦除1 |快-最多60s 为 60s；名称里写了「最多60s」「＜15s」之类优先按名称解析。"""
+    raw = str(name or "")
+    m = re.search(r"(?:最多|＜|<|≤|小于)\s*(\d+)\s*s", raw) or re.search(r"(\d+)\s*s\s*内", raw)
+    if m:
+        return int(m.group(1))
+    low = raw.lower()
+    if "去字幕" in raw or "video-clean" in low or "clean-v3" in low:
+        return 180
+    if "超清放大" in raw or "模糊视频" in raw or "放大v3" in raw or "upscale" in low:
+        return 180
+    if "水印" in raw:
+        return 60
+    return None
 
 
 def recommend_channel(channels, intent):
@@ -331,6 +359,7 @@ def recommend_channel(channels, intent):
         "channel_id": match.get("id"),
         "channel_name": match.get("name"),
         "suggested_options": suggested,
+        "max_duration_seconds": rule.get("max_duration_seconds") or channel_max_duration(match.get("name")),
     }
 
 
@@ -713,6 +742,31 @@ def save_result(res, kind, task_id, out_dir, no_download=False, download=None):
     raise CsYfError("TASK_SUCCESS_NO_RESULT: server returned no url or base64")
 
 
+def validate_local_video_durations(channel, values):
+    """本地参考视频超过渠道时长上限时提前报错（公网 URL 交给服务端校验）。
+    线上限制：视频去字幕v3 / 模糊视频超清放大v3 最长 180s，视频水印擦除1 |快-最多60s 最长 60s。"""
+    limit = channel_max_duration(channel.get("name"))
+    if not limit:
+        return
+    for value in values or []:
+        value = str(value)
+        if value.lower().startswith("data:") or re.match(r"^https?://", value, re.I):
+            continue
+        path = Path(value).expanduser().resolve()
+        if not path.is_file():
+            continue  # upload_local 会给出文件不存在错误
+        info = video_meta(path)
+        try:
+            duration = float(info.get("duration"))
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration > limit + 1e-6:
+            raise CsYfError(
+                "Reference video for %s must be at most %d seconds (%.2f seconds supplied)."
+                % (channel.get("name"), limit, duration)
+            )
+
+
 def run_generation(args, kind):
     base = resolve_base(args.base_url)
     token, _ = ensure_session(base)
@@ -725,6 +779,7 @@ def run_generation(args, kind):
         "quality": getattr(args, "quality", None),
         "mode": getattr(args, "mode", None),
     })
+    validate_local_video_durations(channel, getattr(args, "video", None))
     image_urls = resolve_refs(base, token, getattr(args, "image", None), "images")
     video_urls = resolve_refs(base, token, getattr(args, "video", None), "videos")
     audio_urls = resolve_refs(base, token, getattr(args, "audio", None), "audios")
@@ -848,7 +903,10 @@ def build_parser():
     add_base(p)
     p.add_argument(
         "--intent", required=True,
-        choices=["image-default", "video-default", "image-to-video", "video-edit", "subtitle-remove"],
+        choices=[
+            "image-default", "video-default", "image-to-video", "video-edit",
+            "subtitle-remove", "video-upscale", "watermark-remove",
+        ],
     )
 
     p = sub.add_parser("upload", help="upload local reference media and print URLs")

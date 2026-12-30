@@ -40,6 +40,53 @@ class CsYfTests(unittest.TestCase):
         with self.assertRaises(csyf.CsYfError):
             csyf.recommend_channel(channels, "nope")
 
+    def test_recommend_production_channel_names_and_duration_limits(self):
+        channels = [
+            {"id": 58, "name": "全能生图-2.1", "options": {"category": "image"}},
+            {"id": 117, "name": "Wan 3.0", "options": {"category": "video"}},
+            {"id": 693, "name": "Gemini Omni 1.2 Flash", "options": {"category": "video"}},
+            {"id": 709, "name": "happywan", "options": {"category": "video"}},
+            {"id": 701, "name": "视频去字幕v3", "options": {"category": "video", "uiOptions": [
+                {"name": "quality", "values": ["high", "pro"], "default": "pro"},
+            ]}},
+            {"id": 700, "name": "模糊视频超清放大v3 ", "options": {"category": "video"}},
+            {"id": 711, "name": "视频水印擦除1 |快-最多60s", "options": {"category": "video"}},
+        ]
+        self.assertEqual(csyf.recommend_channel(channels, "image-default")["channel_id"], 58)
+        self.assertEqual(csyf.recommend_channel(channels, "video-default")["channel_id"], 117)
+        self.assertEqual(csyf.recommend_channel(channels, "image-to-video")["channel_id"], 693)
+        self.assertEqual(csyf.recommend_channel(channels, "video-edit")["channel_id"], 709)
+        sub = csyf.recommend_channel(channels, "subtitle-remove")
+        self.assertEqual(sub["channel_id"], 701)
+        self.assertEqual(sub["max_duration_seconds"], 180)
+        up = csyf.recommend_channel(channels, "video-upscale")
+        self.assertEqual(up["channel_id"], 700)
+        self.assertEqual(up["max_duration_seconds"], 180)
+        wm = csyf.recommend_channel(channels, "watermark-remove")
+        self.assertEqual(wm["channel_id"], 711)
+        self.assertEqual(wm["max_duration_seconds"], 60)
+        self.assertEqual(csyf.channel_max_duration("视频去字幕v3"), 180)
+        self.assertEqual(csyf.channel_max_duration("模糊视频超清放大v3 "), 180)
+        self.assertEqual(csyf.channel_max_duration("视频水印擦除1 |快-最多60s"), 60)
+        self.assertEqual(csyf.channel_max_duration("clean-v2-video 去水印| 素材＜15s"), 15)
+
+    def test_validate_local_video_durations(self):
+        local = Path(self.tmp.name) / "clip.mp4"
+        local.write_bytes(b"fake")
+        sub = {"name": "视频去字幕v3"}
+        with mock.patch.object(csyf, "video_meta", return_value={"duration": "180.0"}):
+            csyf.validate_local_video_durations(sub, [str(local)])
+        with mock.patch.object(csyf, "video_meta", return_value={"duration": "180.5"}):
+            with self.assertRaisesRegex(csyf.CsYfError, "at most 180 seconds"):
+                csyf.validate_local_video_durations(sub, [str(local)])
+        wm = {"name": "视频水印擦除1 |快-最多60s"}
+        with mock.patch.object(csyf, "video_meta", return_value={"duration": "61"}):
+            with self.assertRaisesRegex(csyf.CsYfError, "at most 60 seconds"):
+                csyf.validate_local_video_durations(wm, [str(local)])
+        # 公网 URL 不拉取校验
+        with mock.patch.object(csyf, "video_meta", side_effect=AssertionError("should not probe")):
+            csyf.validate_local_video_durations(sub, ["https://cdn.test/v.mp4"])
+
     def test_resolve_base_defaults_to_production_domain(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CSYF_BASE_URL", None)
