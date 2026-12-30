@@ -7,7 +7,7 @@ description: Generate images and videos through the cs-yf site (cs-yf). Use when
 
 Generate images and videos with the cs-yf site API. All work is done by one script, `scripts/csyf.py`. Use only that script. Do not write your own HTTP calls.
 
-Run the script with `python` (or `python3` if `python` is missing). On Windows, if both are the Microsoft Store placeholder that prints nothing, use `py`. Paths below are relative to this skill's folder.
+Run the script with `python` (or `python3` if `python` is missing). On Windows, if both are the Microsoft Store placeholder that prints nothing, use `py`. Paths below are relative to this skill's folder. Local image preparation needs Pillow and local video preparation needs ffmpeg/ffprobe (see section 7).
 
 This skill only generates **images and videos**. It calls the site's `/api/generate/submit` + `/api/generate/poll` directly, so nothing is saved to a canvas node. Credits are still deducted and generation logs are still recorded on the server, same as using the website.
 
@@ -110,6 +110,16 @@ python scripts/csyf.py upload --image "product.png" --video "part1.mp4"
 ```
 
 Prints the R2 URLs for the given local files or existing URLs without generating. Useful when preparing references for a request the user wants to review first.
+
+### Local reference processing (before upload)
+
+All local uploads (`upload`, `image`, `video`) go through the same preparation step; the original file is never modified, and prepared temp copies are cleaned up automatically. URLs pass through unchanged.
+
+- **Images** (requires Pillow: `python -m pip install Pillow`, Windows: `py -m pip install Pillow`): EXIF orientation fixed; longest edge upscaled to at least 720 px if smaller, downscaled to at most 2560 px if larger (no cropping); converted to RGB JPEG Q90; transparency flattened to white; animated images use the first frame; metadata stripped.
+- **Videos** (requires `ffmpeg` and `ffprobe` in PATH): if the short side is larger than 720 px, scale to 720p; if the longest edge is below 720 px, upscale to 720 px; if within range, keep the original. Output is H.264 MP4 (`-crf 24 -preset veryfast -pix_fmt yuv420p`), original frame timing and first audio track preserved, metadata removed.
+- **Audio**: uploaded unchanged.
+- If a local file's format is unsupported or does not match its extension, the script stops with an error instead of uploading it.
+- Supported local extensions: images png/jpg/jpeg/webp/gif; videos mp4/mov/webm; audio wav/mp3/m4a/flac/ogg/aac. Files up to 100 MB are allowed by the site.
 
 ## 8. Rules
 

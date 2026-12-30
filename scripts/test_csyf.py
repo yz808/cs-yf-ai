@@ -184,5 +184,64 @@ class CsYfTests(unittest.TestCase):
                 csyf.poll_task("http://x", "t", 1, "task", "image", timeout=10)
 
 
+    def test_prepare_local_image_converts_to_720_jpeg(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        src = Path(self.tmp.name) / "tiny.png"
+        Image.new("RGBA", (100, 100), (255, 0, 0, 128)).save(src)
+        out = csyf.prepare_local(src, "images", Path(self.tmp.name) / "prep")
+        self.assertEqual(out.suffix, ".jpg")
+        with Image.open(out) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertEqual(im.size, (720, 720))
+
+    def test_prepare_local_audio_unchanged(self):
+        src = Path(self.tmp.name) / "a.mp3"
+        src.write_bytes(b"ID3" + b"\x00" * 10)
+        self.assertEqual(csyf.prepare_local(src, "audios", Path(self.tmp.name) / "x"), src)
+
+    def test_validate_local_file_rejects_unsupported_or_mismatched(self):
+        bad = Path(self.tmp.name) / "a.txt"
+        bad.write_text("x", encoding="utf-8")
+        with self.assertRaises(csyf.CsYfError):
+            csyf.validate_local_file(bad, "images")
+        fake = Path(self.tmp.name) / "fake.png"
+        fake.write_bytes(b"not png")
+        with self.assertRaisesRegex(csyf.CsYfError, "does not match"):
+            csyf.validate_local_file(fake, "images")
+
+    def test_upload_local_prepares_image_and_sends_prepared_size(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        src = Path(self.tmp.name) / "tiny.png"
+        Image.new("RGB", (100, 100), (0, 0, 255)).save(src)
+        captured = {}
+
+        class FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=0):
+            captured["data"] = req.data
+            captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
+            return FakeResp()
+
+        with mock.patch.object(csyf, "api", return_value={
+            "uploadUrl": "https://r2.test/put", "publicUrl": "https://cdn.test/x.jpg",
+        }) as api_mock, mock.patch.object(csyf.urllib.request, "urlopen", side_effect=fake_urlopen):
+            url = csyf.upload_local("http://site.test", "tok", str(src), "images")
+        self.assertEqual(url, "https://cdn.test/x.jpg")
+        body = api_mock.call_args[0][4]
+        self.assertEqual(body["filename"], "tiny.jpg")
+        self.assertEqual(body["contentType"], "image/jpeg")
+        self.assertEqual(body["size"], len(captured["data"]))
+        self.assertEqual(int(captured["headers"]["content-length"]), len(captured["data"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """cs-yf AI media CLI: login, list channels, submit image/video tasks, poll, and download results.
 
-Only the Python standard library is required. Channels and their uiOptions are
-fetched from the server at runtime, so no channel IDs are hardcoded.
+Python 3.8+. Local images are prepared with Pillow and local videos with
+ffmpeg/ffprobe before upload (see prepare_local). Channels and their uiOptions
+are fetched from the server at runtime, so no channel IDs are hardcoded.
 
 Commands:
   login --username USER [--password PASS] [--base-url URL]
@@ -25,7 +26,9 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -58,6 +61,17 @@ MIME_EXT = {
     "audio/flac": ".flac",
 }
 FALLBACK_EXT = {"images": ".png", "videos": ".mp4", "audios": ".mp3"}
+
+# 本地参考素材支持的扩展名（与参考 skill yaofei-ai 一致）
+MEDIA = {
+    "images": {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+               "webp": "image/webp", "gif": "image/gif"},
+    "videos": {"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm"},
+    "audios": {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+               "flac": "audio/flac", "ogg": "audio/ogg", "aac": "audio/aac"},
+}
+# 与服务端 /api/upload 的上限一致（100MB）
+UPLOAD_LIMIT = 100 * 1024 * 1024
 
 
 class CsYfError(Exception):
@@ -432,37 +446,167 @@ def guess_content_type(path, kind):
     )
 
 
+def media_signature(ext, data):
+    if ext in ("mp4", "mov", "m4a"):
+        return data[4:8] == b"ftyp"
+    if ext in ("webp", "wav"):
+        return data[:4] == b"RIFF" and data[8:12] == (b"WEBP" if ext == "webp" else b"WAVE")
+    if ext in ("mp3", "aac"):
+        return data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 255 and data[1] & 224 == 224)
+    return data.startswith({"jpg": b"\xff\xd8\xff", "jpeg": b"\xff\xd8\xff",
+                            "png": b"\x89PNG\r\n\x1a\n", "gif": (b"GIF87a", b"GIF89a"),
+                            "webm": b"\x1aE\xdf\xa3", "flac": b"fLaC", "ogg": b"OggS"}[ext])
+
+
+def validate_local_file(path, kind):
+    ext = path.suffix[1:].lower()
+    if ext not in MEDIA.get(kind, {}):
+        raise CsYfError("Unsupported local %s format. Allowed: %s" % (kind, ", ".join(MEDIA[kind])))
+    try:
+        with path.open("rb") as f:
+            head = f.read(32)
+    except OSError as exc:
+        raise CsYfError("Cannot read local %s file: %s" % (kind, str(exc)[:200]))
+    if not media_signature(ext, head):
+        raise CsYfError("Local file does not match its media type: " + path.name)
+
+
+def prepare_jpeg(source, dest):
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise CsYfError("Local images require Pillow. Install with: python -m pip install Pillow (Windows: py -m pip install Pillow).")
+    try:
+        with Image.open(source) as image:
+            if getattr(image, "is_animated", False):
+                log("[prepare] animated image: using the first frame for JPEG")
+            image.seek(0)
+            original = ImageOps.exif_transpose(image)
+            transparent = "A" in original.getbands() or "transparency" in original.info
+            picture = original.convert("RGBA" if transparent else "RGB")
+            lanczos = getattr(Image, "Resampling", Image).LANCZOS
+            longest = max(picture.size)
+            if longest < 720:
+                size = tuple(max(1, round(n * 720 / longest)) for n in picture.size)
+                picture = picture.resize(size, lanczos)
+            elif longest > 2560:
+                picture.thumbnail((2560, 2560), lanczos)
+            if transparent:
+                canvas = Image.new("RGB", picture.size, "white")
+                canvas.paste(picture, mask=picture.getchannel("A"))
+                picture = canvas
+            picture.info.clear()
+            picture.save(dest, format="JPEG", quality=90, optimize=True, subsampling=0)
+            log("[prepare] JPEG Q90 %dx%d" % picture.size)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise CsYfError("JPEG preparation failed: %s" % exc)
+    return dest
+
+
+def media_tool(argv):
+    try:
+        return subprocess.run(argv, check=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+    except FileNotFoundError:
+        raise CsYfError("Local video preparation requires ffmpeg and ffprobe in PATH.")
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode("utf8", "replace")[-500:]
+        raise CsYfError("%s failed: %s" % (argv[0], detail))
+
+
+def video_meta(path):
+    data = media_tool(["ffprobe", "-v", "error", "-select_streams", "V:0",
+                       "-show_entries", "stream=width,height,nb_frames,duration",
+                       "-of", "json", str(path)])
+    try:
+        stream = json.loads(data)["streams"][0]
+        if min(int(stream["width"]), int(stream["height"])) < 1:
+            raise ValueError
+        return stream
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise CsYfError("Cannot determine video dimensions.")
+
+
+def prepare_video(source, dest):
+    info = video_meta(source)
+    width, height = info["width"], info["height"]
+    upscale = max(width, height) < 720
+    if upscale:
+        # FFmpeg auto-rotates before scaling. -2 keeps the other side even for 4:2:0.
+        scale = "scale=w='if(gte(iw,ih),720,-2)':h='if(gte(iw,ih),-2,720)':flags=lanczos"
+    elif min(width, height) > 720:
+        scale = "scale=w='if(gte(iw,ih),-2,720)':h='if(gte(iw,ih),720,-2)':flags=lanczos"
+    else:
+        log("[prepare] video within size range, keeping original")
+        return source
+    media_tool(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-i", str(source),
+                "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
+                "-vf", scale, "-fps_mode", "passthrough", "-c:v", "libx264", "-crf", "24",
+                "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", str(dest)])
+    if not upscale and dest.stat().st_size > source.stat().st_size:
+        log("[prepare] 720p CRF 24 output is larger than the source")
+    out = video_meta(dest)
+    check_edge = max if upscale else min
+    if check_edge(out["width"], out["height"]) != 720:
+        raise CsYfError("Unexpected video dimensions after resizing.")
+    if str(info.get("nb_frames", "")).isdigit() and info["nb_frames"] != out.get("nb_frames"):
+        raise CsYfError("Video frame count changed during resizing.")
+    log("[prepare] H.264 CRF 24 MP4 %dx%d" % (out["width"], out["height"]))
+    return dest
+
+
+def prepare_local(source, kind, prefix):
+    try:
+        if kind == "images":
+            result = prepare_jpeg(source, prefix.with_suffix(".jpg"))
+        elif kind == "videos":
+            result = prepare_video(source, prefix.with_suffix(".mp4"))
+        else:
+            result = source
+        if not 0 < result.stat().st_size <= UPLOAD_LIMIT:
+            raise CsYfError("Prepared file must be non-empty and at most %d bytes." % UPLOAD_LIMIT)
+        return result
+    except OSError as exc:
+        raise CsYfError("Cannot prepare media: %s" % exc)
+
+
 def upload_local(base, token, path_str, kind):
     path = Path(path_str).expanduser().resolve()
     if not path.is_file():
         raise CsYfError("File not found: %s" % path_str)
     if path.stat().st_size <= 0:
         raise CsYfError("Empty file: %s" % path_str)
-    content_type = guess_content_type(path, kind)
-    res = api(base, "POST", "/api/upload", token, {
-        "filename": path.name,
-        "contentType": content_type,
-        "folder": "7day",
-    })
-    upload_url = res.get("uploadUrl")
-    public_url = res.get("publicUrl")
-    if not upload_url or not public_url:
-        raise CsYfError("upload presign response missing uploadUrl/publicUrl")
-    data = path.read_bytes()
-    req = urllib.request.Request(upload_url, data=data, method="PUT")
-    req.add_header("Content-Type", content_type)
-    req.add_header("Content-Length", str(len(data)))
-    req.add_header("User-Agent", UA)
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            if resp.status not in (200, 201, 204):
-                raise CsYfError("R2 upload failed: HTTP %d" % resp.status)
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:200]
-        raise CsYfError("R2 upload failed: HTTP %d %s" % (e.code, detail))
-    except urllib.error.URLError as e:
-        raise CsYfError("R2 upload network error: %s" % e.reason)
-    return public_url
+    validate_local_file(path, kind)
+    with tempfile.TemporaryDirectory(prefix="csyf-media-") as tmp:
+        prepared = prepare_local(path, kind, Path(tmp) / path.stem)
+        size = prepared.stat().st_size
+        content_type = guess_content_type(prepared, kind)
+        res = api(base, "POST", "/api/upload", token, {
+            "filename": prepared.name,
+            "contentType": content_type,
+            "folder": "7day",
+            "size": size,
+        })
+        upload_url = res.get("uploadUrl")
+        public_url = res.get("publicUrl")
+        if not upload_url or not public_url:
+            raise CsYfError("upload presign response missing uploadUrl/publicUrl")
+        data = prepared.read_bytes()
+        req = urllib.request.Request(upload_url, data=data, method="PUT")
+        req.add_header("Content-Type", content_type)
+        req.add_header("Content-Length", str(len(data)))
+        req.add_header("User-Agent", UA)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                if resp.status not in (200, 201, 204):
+                    raise CsYfError("R2 upload failed: HTTP %d" % resp.status)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:200]
+            raise CsYfError("R2 upload failed: HTTP %d %s" % (e.code, detail))
+        except urllib.error.URLError as e:
+            raise CsYfError("R2 upload network error: %s" % e.reason)
+        return public_url
 
 
 def resolve_refs(base, token, values, kind):
